@@ -179,6 +179,11 @@ export const api = {
     if (!res.ok) throw new Error(`TTS failed (${res.status})`);
     return res.blob();
   },
+  translateText: (text: string, language: string) =>
+    request<{ translated_text: string; language: string }>("/api/assistant/translate", {
+      method: "POST",
+      body: JSON.stringify({ text, language }),
+    }),
 
   // Admin
   adminOverview: () => request<any>("/api/admin/overview"),

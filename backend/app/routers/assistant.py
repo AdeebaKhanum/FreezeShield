@@ -13,6 +13,7 @@ from app.models.models import Case, ChatMessage, Document, Merchant, Transaction
 from app.schemas.schemas import ChatMessageOut, ChatSendRequest
 from app.services.ai_service import (
     AIProviderUnavailable,
+    _call_llm,
     case_officer_unavailable_message,
     generate_assistant_reply,
     is_safe_case_officer_response,
@@ -328,3 +329,25 @@ async def synthesize_speech(
     if not audio_bytes:
         raise HTTPException(status_code=503, detail="Speech synthesis returned empty audio.")
     return Response(content=audio_bytes, media_type="audio/mpeg")
+
+
+@router.post("/translate")
+async def translate_text(
+    payload: TtsRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """Faithfully translate a notice explanation into English, Hindi, or Kannada."""
+    clean_text = payload.text.strip()
+    if not clean_text or payload.language == "en":
+        return {"translated_text": clean_text, "language": payload.language}
+    target_lang = "Hindi (Devanagari script)" if payload.language == "hi" else "Kannada (Kannada script)"
+    system_prompt = (
+        f"You are a faithful translator for Indian small merchants. Translate the given bank-notice explanation "
+        f"accurately into {target_lang}. Do NOT add new facts, numbers, promises, or legal conclusions. "
+        f"Return only the translated plain text."
+    )
+    try:
+        translated, _ = await _call_llm(system_prompt, clean_text)
+        return {"translated_text": translated.strip() or clean_text, "language": payload.language}
+    except Exception:
+        return {"translated_text": clean_text, "language": "en"}

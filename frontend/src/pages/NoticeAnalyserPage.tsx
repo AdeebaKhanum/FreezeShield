@@ -1,12 +1,28 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
   FileText,
+  Pause,
+  Play,
   Save,
+  Square,
   Upload,
+  Volume2,
 } from "lucide-react";
+
+const VOICE_SPEED_KEY = "freeze_shield_voice_speed";
+const SPEED_OPTIONS = [0.75, 0.85, 1, 1.25, 1.5] as const;
+
+const AUDIO_LABELS: Record<
+  LanguageCode,
+  { listen: string; loading: string; pause: string; resume: string; stop: string }
+> = {
+  en: { listen: "Listen", loading: "Loading...", pause: "Pause", resume: "Resume", stop: "Stop" },
+  hi: { listen: "सुनें", loading: "लोड हो रहा है...", pause: "रोकें", resume: "जारी रखें", stop: "बंद करें" },
+  kn: { listen: "ಕೇಳಿ", loading: "ಲೋಡ್ ಆಗುತ್ತಿದೆ...", pause: "ವಿರಾಮ", resume: "ಮುಂದುವರಿಸಿ", stop: "ನಿಲ್ಲಿಸಿ" },
+};
 import { api } from "../lib/api";
 import { DocumentItem, LanguageCode } from "../types";
 import { Card, LoadingState, formatDateTime } from "../components/ui";
@@ -194,6 +210,155 @@ export function NoticeAnalyserPage({
   const [editedValues, setEditedValues] = useState<Record<string, string>>({});
   const [savingFields, setSavingFields] = useState(false);
   const [samples, setSamples] = useState<{ filename: string; size_bytes: number }[]>([]);
+  const [translatedMap, setTranslatedMap] = useState<Record<string, string>>({});
+  const [translating, setTranslating] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [loadingAudio, setLoadingAudio] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(() => {
+    const saved = Number(localStorage.getItem(VOICE_SPEED_KEY));
+    return SPEED_OPTIONS.includes(saved as any) ? saved : 0.85;
+  });
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  const usingFallbackRef = useRef(false);
+  const audioCopy = AUDIO_LABELS[language];
+
+  const stopAudio = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    usingFallbackRef.current = false;
+    setIsSpeaking(false);
+    setIsPaused(false);
+    setLoadingAudio(false);
+  };
+
+  useEffect(() => () => stopAudio(), []);
+
+  useEffect(() => {
+    stopAudio();
+    if (!selected?.ai_explanation || language === "en") return;
+    const key = `${selected.id}:${language}`;
+    if (translatedMap[key]) return;
+    let active = true;
+    setTranslating(true);
+    api
+      .translateText(selected.ai_explanation, language)
+      .then((res) => {
+        if (!active) return;
+        setTranslatedMap((prev) => ({ ...prev, [key]: res.translated_text }));
+      })
+      .catch(() => {
+        // Keep original text on failure
+      })
+      .finally(() => {
+        if (active) setTranslating(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selected?.id, selected?.ai_explanation, language]);
+
+  const displayedExplanation =
+    selected?.ai_explanation
+      ? language === "en"
+        ? selected.ai_explanation
+        : translatedMap[`${selected.id}:${language}`] || selected.ai_explanation
+      : "";
+
+  const speakFallback = (text: string) => {
+    if (!("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.rate = playbackRate;
+    const targetLang = language === "hi" ? "hi-IN" : language === "kn" ? "kn-IN" : "en-IN";
+    utter.lang = targetLang;
+    const voices = window.speechSynthesis.getVoices();
+    const prefix = targetLang.split("-")[0];
+    const matched =
+      voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+    if (matched) utter.voice = matched;
+    usingFallbackRef.current = true;
+    setIsSpeaking(true);
+    setIsPaused(false);
+    utter.onend = () => stopAudio();
+    utter.onerror = () => stopAudio();
+    window.speechSynthesis.speak(utter);
+  };
+
+  const toggleListenExplanation = async () => {
+    if (isSpeaking) {
+      if (audioRef.current) {
+        if (isPaused) {
+          await audioRef.current.play().catch(() => stopAudio());
+          setIsPaused(false);
+        } else {
+          audioRef.current.pause();
+          setIsPaused(true);
+        }
+        return;
+      }
+      if (usingFallbackRef.current && "speechSynthesis" in window) {
+        if (isPaused) {
+          window.speechSynthesis.resume();
+          setIsPaused(false);
+        } else {
+          window.speechSynthesis.pause();
+          setIsPaused(true);
+        }
+        return;
+      }
+    }
+    if (!displayedExplanation) return;
+    stopAudio();
+    setLoadingAudio(true);
+    try {
+      let textToSpeak = displayedExplanation;
+      if (language !== "en" && !translatedMap[`${selected?.id}:${language}`]) {
+        const res = await api.translateText(displayedExplanation, language);
+        textToSpeak = res.translated_text;
+        if (selected?.id) {
+          setTranslatedMap((prev) => ({ ...prev, [`${selected.id}:${language}`]: textToSpeak }));
+        }
+      }
+      const blob = await api.synthesizeSpeech(textToSpeak, language);
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.playbackRate = playbackRate;
+      audioRef.current = audio;
+      audioUrlRef.current = url;
+      usingFallbackRef.current = false;
+      audio.onended = () => stopAudio();
+      audio.onerror = () => {
+        stopAudio();
+        speakFallback(textToSpeak);
+      };
+      setLoadingAudio(false);
+      setIsSpeaking(true);
+      setIsPaused(false);
+      await audio.play();
+    } catch {
+      setLoadingAudio(false);
+      speakFallback(displayedExplanation);
+    }
+  };
+
+  const handleRateChange = (rate: number) => {
+    setPlaybackRate(rate);
+    localStorage.setItem(VOICE_SPEED_KEY, String(rate));
+    if (audioRef.current) audioRef.current.playbackRate = rate;
+  };
 
   const load = () => {
     setLoading(true);
@@ -425,11 +590,73 @@ export function NoticeAnalyserPage({
                   </p>
                 </Card>
                 <Card className="p-4 border-teal-200 bg-teal-50/30">
-                  <h4 className="text-xs font-semibold uppercase tracking-wider text-teal-800">
-                    {copy.simpleHeading}
-                  </h4>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-semibold uppercase tracking-wider text-teal-800">
+                      {copy.simpleHeading}
+                    </h4>
+                    {selected.ai_explanation && (
+                      <div className="flex items-center gap-1.5 text-[11px]">
+                        <button
+                          type="button"
+                          disabled={loadingAudio}
+                          onClick={toggleListenExplanation}
+                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 border cursor-pointer disabled:opacity-50 ${
+                            isSpeaking
+                              ? "border-[#0F294A] bg-[#0F294A]/10 text-[#0F294A] font-medium"
+                              : "border-teal-300 bg-white text-teal-800 hover:bg-teal-50"
+                          }`}
+                        >
+                          {loadingAudio ? (
+                            <>
+                              <Volume2 className="h-3 w-3 animate-pulse" />
+                              {audioCopy.loading}
+                            </>
+                          ) : isSpeaking ? (
+                            isPaused ? (
+                              <>
+                                <Play className="h-3 w-3" />
+                                {audioCopy.resume}
+                              </>
+                            ) : (
+                              <>
+                                <Pause className="h-3 w-3" />
+                                {audioCopy.pause}
+                              </>
+                            )
+                          ) : (
+                            <>
+                              <Volume2 className="h-3 w-3" />
+                              {audioCopy.listen}
+                            </>
+                          )}
+                        </button>
+                        {isSpeaking && (
+                          <button
+                            type="button"
+                            onClick={stopAudio}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-slate-600 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                          >
+                            <Square className="h-2.5 w-2.5 fill-current" />
+                            {audioCopy.stop}
+                          </button>
+                        )}
+                        <select
+                          value={playbackRate}
+                          onChange={(e) => handleRateChange(Number(e.target.value))}
+                          aria-label="Voice playback speed"
+                          className="rounded border border-teal-200 bg-white px-1 py-0.5 text-[10px] text-slate-700 cursor-pointer"
+                        >
+                          {SPEED_OPTIONS.map((rate) => (
+                            <option key={rate} value={rate}>
+                              {rate === 1 ? "1.0x" : `${rate}x`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
                   <p className="mt-2 text-xs leading-relaxed text-slate-800">
-                    {selected.ai_explanation || copy.noExplanation}
+                    {translating ? `${displayedExplanation} ...` : displayedExplanation || copy.noExplanation}
                   </p>
                 </Card>
               </div>
